@@ -1,0 +1,6 @@
+{
+  "name": "AvaVision Visualizer",
+  "description": "تبدیل خودکار فایل MP3 به ویدیو ویژوالایزر با پردازش ۱۰۰٪ روی گوشی و بدون نیاز به نرم‌افزار تدوین.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
