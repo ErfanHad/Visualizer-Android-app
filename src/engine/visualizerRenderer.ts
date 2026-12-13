@@ -222,6 +222,15 @@ async function getBackgroundAndCoverCanvas(coverUrl: string): Promise<HTMLCanvas
   return bgCanvas;
 }
 
+export function clearVisualizerSceneCache(): void {
+  if (cachedBgCanvas) {
+    cachedBgCanvas.width = 0;
+    cachedBgCanvas.height = 0;
+    cachedBgCanvas = null;
+  }
+  cachedBgKey = '';
+}
+
 export async function prepareVisualizerScene(options: {
   title: string;
   artist: string;

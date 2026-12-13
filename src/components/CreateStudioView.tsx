@@ -16,6 +16,7 @@ import { extractMp3Metadata, type TrackMetadata } from '../engine/id3Parser';
 import { exportVisualizerVideo, type ExportProgress, type ExportResult } from '../engine/videoExporter';
 import { saveGeneratedVideo } from '../engine/videoStorage';
 import {
+  clearVisualizerSceneCache,
   FONT_PRESETS,
   fmtTime,
   isRtlText,
@@ -34,6 +35,32 @@ interface CreateStudioViewProps {
 
 type StudioStage = 'idle' | 'analyzing' | 'ready' | 'exporting' | 'done';
 
+function createAudioContextWithPreferredSampleRate(preferredSampleRate: number | null): {
+  ctx: AudioContext;
+  requestedSampleRate: number | null;
+  rateMatched: boolean;
+} {
+  if (preferredSampleRate && preferredSampleRate > 0) {
+    try {
+      const ctx = new AudioContext({ sampleRate: preferredSampleRate });
+      const rateMatched = ctx.sampleRate === preferredSampleRate;
+      if (!rateMatched) {
+        console.info(
+          `[Audio] Requested sampleRate ${preferredSampleRate} Hz, browser selected ${ctx.sampleRate} Hz.`
+        );
+      }
+      return { ctx, requestedSampleRate: preferredSampleRate, rateMatched };
+    } catch (err) {
+      console.warn(
+        `[Audio] Requested sampleRate ${preferredSampleRate} Hz unsupported by AudioContext; using device default.`,
+        err
+      );
+    }
+  }
+  const ctx = new AudioContext();
+  return { ctx, requestedSampleRate: preferredSampleRate, rateMatched: false };
+}
+
 export const CreateStudioView: React.FC<CreateStudioViewProps> = ({ onVideoSaved }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const previewCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -42,6 +69,10 @@ export const CreateStudioView: React.FC<CreateStudioViewProps> = ({ onVideoSaved
   const sourceNodeRef = useRef<AudioBufferSourceNode | null>(null);
   const rafRef = useRef<number>(0);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const analysisAbortRef = useRef<AbortController | null>(null);
+  const exportVideoUrlRef = useRef<string | null>(null);
+  const exportResultRef = useRef<ExportResult | null>(null);
+  const coverUrlRef = useRef<string | null>(null);
 
   const [stage, setStage] = useState<StudioStage>('idle');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -77,6 +108,10 @@ export const CreateStudioView: React.FC<CreateStudioViewProps> = ({ onVideoSaved
   const [exportResult, setExportResult] = useState<ExportResult | null>(null);
   const [exportVideoUrl, setExportVideoUrl] = useState<string | null>(null);
 
+  exportVideoUrlRef.current = exportVideoUrl;
+  exportResultRef.current = exportResult;
+  coverUrlRef.current = metadata?.coverUrl ?? null;
+
   const stopPreviewPlayback = useCallback(() => {
     if (rafRef.current) {
       cancelAnimationFrame(rafRef.current);
@@ -99,16 +134,31 @@ export const CreateStudioView: React.FC<CreateStudioViewProps> = ({ onVideoSaved
     preloadAllVisualizerFonts();
   }, []);
 
-  // Cleanup URLs on unmount
+  // Cleanup URLs, buffers, workers, and OPFS temp files on unmount
   useEffect(() => {
     return () => {
       stopPreviewPlayback();
-      if (audioCtxRef.current) {
-        audioCtxRef.current.close().catch(() => {});
+      if (analysisAbortRef.current) {
+        analysisAbortRef.current.abort();
+        analysisAbortRef.current = null;
       }
       if (abortControllerRef.current) {
         abortControllerRef.current.abort();
+        abortControllerRef.current = null;
       }
+      if (audioCtxRef.current) {
+        audioCtxRef.current.close().catch(() => {});
+        audioCtxRef.current = null;
+      }
+      audioBufferRef.current = null;
+      if (exportVideoUrlRef.current) {
+        URL.revokeObjectURL(exportVideoUrlRef.current);
+      }
+      if (coverUrlRef.current) {
+        URL.revokeObjectURL(coverUrlRef.current);
+      }
+      void exportResultRef.current?.cleanup?.();
+      clearVisualizerSceneCache();
     };
   }, [stopPreviewPlayback]);
 
@@ -150,13 +200,25 @@ export const CreateStudioView: React.FC<CreateStudioViewProps> = ({ onVideoSaved
 
   const handleFileSelected = async (file: File) => {
     stopPreviewPlayback();
+    if (analysisAbortRef.current) {
+      analysisAbortRef.current.abort();
+    }
+    const analysisController = new AbortController();
+    analysisAbortRef.current = analysisController;
+    const { signal } = analysisController;
+
     if (exportVideoUrl) {
       URL.revokeObjectURL(exportVideoUrl);
       setExportVideoUrl(null);
     }
+    if (exportResult?.cleanup) {
+      void exportResult.cleanup();
+    }
     if (metadata?.coverUrl) {
       URL.revokeObjectURL(metadata.coverUrl);
     }
+    audioBufferRef.current = null;
+    clearVisualizerSceneCache();
 
     setErrorMsg(null);
     setExportResult(null);
@@ -171,41 +233,81 @@ export const CreateStudioView: React.FC<CreateStudioViewProps> = ({ onVideoSaved
     setAnalysisPct(5);
 
     try {
-      const buffer = await file.arrayBuffer();
+      let buffer: ArrayBuffer | null = await file.arrayBuffer();
+      if (signal.aborted) throw new DOMException('Analysis cancelled', 'AbortError');
+
       const meta = await extractMp3Metadata(file, buffer);
+      if (signal.aborted) {
+        URL.revokeObjectURL(meta.coverUrl);
+        throw new DOMException('Analysis cancelled', 'AbortError');
+      }
       setMetadata(meta);
       setTitleInput(meta.title);
       setArtistInput(meta.artist);
       setAnalysisPct(15);
 
-      const decodeCtx = new AudioContext();
+      const { ctx: decodeCtx } = createAudioContextWithPreferredSampleRate(
+        meta.sampleRateDetected ? meta.sampleRate : null
+      );
       let decoded: AudioBuffer;
       try {
-        decoded = await decodeCtx.decodeAudioData(buffer.slice(0));
+        // extractMp3Metadata has finished reading bytes, so pass buffer directly without duplicating in memory
+        decoded = await decodeCtx.decodeAudioData(buffer);
       } finally {
+        buffer = null;
         decodeCtx.close().catch(() => {});
       }
+
+      if (signal.aborted) throw new DOMException('Analysis cancelled', 'AbortError');
 
       if (decoded.duration <= 0.05) {
         throw new Error('مدت زمان فایل صوتی بسیار کوتاه یا غیرقابل خواندن است.');
       }
 
+      if (meta.sampleRateDetected && decoded.sampleRate !== meta.sampleRate) {
+        console.info(
+          `[Audio] Actual decoded AudioBuffer sampleRate is ${decoded.sampleRate} Hz (MP3 header was ${meta.sampleRate} Hz).`
+        );
+      } else {
+        console.info(
+          `[Audio] Using sampleRate ${decoded.sampleRate} Hz, ${decoded.numberOfChannels} ch (${meta.bitrateMode} ${meta.bitrateKbps} kbps -> AAC ${meta.recommendedAudioKbps} kbps).`
+        );
+      }
+
       audioBufferRef.current = decoded;
-      const result = await analyzeAudioBuffer(decoded, (pct) => {
-        setAnalysisPct(15 + Math.round(pct * 0.85));
-      });
+      const result = await analyzeAudioBuffer(
+        decoded,
+        (pct) => {
+          if (!signal.aborted) {
+            setAnalysisPct(15 + Math.round(pct * 0.85));
+          }
+        },
+        signal
+      );
+
+      if (signal.aborted) throw new DOMException('Analysis cancelled', 'AbortError');
 
       setAnalysis(result);
       setPreviewTime(Math.min(1.5, result.duration * 0.15));
       playOffsetRef.current = Math.min(1.5, result.duration * 0.15);
       setStage('ready');
     } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        if (analysisAbortRef.current === analysisController) {
+          setStage('idle');
+        }
+        return;
+      }
       const message =
         err instanceof Error
           ? err.message
           : 'فایل صوتی قابل پردازش نبود. لطفاً یک فایل MP3 معتبر انتخاب کنید.';
       setErrorMsg(message);
       setStage('idle');
+    } finally {
+      if (analysisAbortRef.current === analysisController) {
+        analysisAbortRef.current = null;
+      }
     }
   };
 
@@ -225,8 +327,13 @@ export const CreateStudioView: React.FC<CreateStudioViewProps> = ({ onVideoSaved
     }
 
     let ctx = audioCtxRef.current;
+    if (ctx && ctx.state !== 'closed' && ctx.sampleRate !== audioBufferRef.current.sampleRate) {
+      ctx.close().catch(() => {});
+      ctx = null;
+      audioCtxRef.current = null;
+    }
     if (!ctx || ctx.state === 'closed') {
-      ctx = new AudioContext();
+      ctx = createAudioContextWithPreferredSampleRate(audioBufferRef.current.sampleRate).ctx;
       audioCtxRef.current = ctx;
     }
     if (ctx.state === 'suspended') {
@@ -290,6 +397,9 @@ export const CreateStudioView: React.FC<CreateStudioViewProps> = ({ onVideoSaved
     const controller = new AbortController();
     abortControllerRef.current = controller;
 
+    let pendingResult: ExportResult | null = null;
+    let pendingUrl: string | null = null;
+
     try {
       const result = await exportVisualizerVideo({
         scene,
@@ -299,10 +409,12 @@ export const CreateStudioView: React.FC<CreateStudioViewProps> = ({ onVideoSaved
         onProgress: (p) => setExportProgress(p),
         signal: controller.signal,
       });
+      pendingResult = result;
 
       const baseName = sourceFile.name.replace(/\.[^/.]+$/, '').trim() || 'visualizer';
       const outFileName = `${baseName}_visualizer.${result.extension}`;
       const url = URL.createObjectURL(result.blob);
+      pendingUrl = url;
 
       await saveGeneratedVideo({
         id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
@@ -317,11 +429,26 @@ export const CreateStudioView: React.FC<CreateStudioViewProps> = ({ onVideoSaved
         coverBlob: metadata.coverBlob,
       });
 
+      if (exportVideoUrl) {
+        URL.revokeObjectURL(exportVideoUrl);
+      }
+      if (exportResult?.cleanup) {
+        void exportResult.cleanup();
+      }
+
       setExportResult(result);
       setExportVideoUrl(url);
+      pendingResult = null;
+      pendingUrl = null;
       setStage('done');
       onVideoSaved();
     } catch (err) {
+      if (pendingUrl) {
+        URL.revokeObjectURL(pendingUrl);
+      }
+      if (pendingResult?.cleanup) {
+        void pendingResult.cleanup();
+      }
       if (err instanceof DOMException && err.name === 'AbortError') {
         setStage('ready');
       } else {
@@ -373,8 +500,13 @@ export const CreateStudioView: React.FC<CreateStudioViewProps> = ({ onVideoSaved
 
   const handleReset = () => {
     stopPreviewPlayback();
+    analysisAbortRef.current?.abort();
+    analysisAbortRef.current = null;
     if (exportVideoUrl) URL.revokeObjectURL(exportVideoUrl);
+    if (exportResult?.cleanup) void exportResult.cleanup();
     if (metadata?.coverUrl) URL.revokeObjectURL(metadata.coverUrl);
+    audioBufferRef.current = null;
+    clearVisualizerSceneCache();
     setExportVideoUrl(null);
     setExportResult(null);
     setMetadata(null);
@@ -654,9 +786,12 @@ export const CreateStudioView: React.FC<CreateStudioViewProps> = ({ onVideoSaved
                   <div className="mt-1 flex flex-wrap items-center gap-x-2 text-xs text-zinc-500 font-mono-tabular">
                     <span>{fmtTime(analysis.duration)}</span>
                     <span aria-hidden="true">·</span>
-                    <span>{metadata.bitrateKbps} kbps</span>
+                    <span>
+                      {metadata.bitrateKbps} kbps
+                      {metadata.bitrateMode !== 'UNKNOWN' ? ` ${metadata.bitrateMode}` : ''}
+                    </span>
                     <span aria-hidden="true">·</span>
-                    <span>{Math.round(analysis.sampleRate / 1000)} kHz</span>
+                    <span>{Number((analysis.sampleRate / 1000).toFixed(1))} kHz</span>
                   </div>
                 </div>
               </div>

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Download, Film, Play, Share2, Trash2 } from 'lucide-react';
 import {
   deleteGeneratedVideo,
@@ -20,19 +20,36 @@ export const VideoLibraryView: React.FC<VideoLibraryViewProps> = ({
   const [loading, setLoading] = useState(true);
   const [activeVideoId, setActiveVideoId] = useState<string | null>(null);
   const [objectUrls, setObjectUrls] = useState<Record<string, { video: string; cover?: string }>>({});
+  const objectUrlsRef = useRef<Record<string, { video: string; cover?: string }>>({});
+  objectUrlsRef.current = objectUrls;
+
+  useEffect(() => {
+    return () => {
+      Object.values(objectUrlsRef.current).forEach((u) => {
+        URL.revokeObjectURL(u.video);
+        if (u.cover) URL.revokeObjectURL(u.cover);
+      });
+    };
+  }, []);
 
   useEffect(() => {
     let mounted = true;
     setLoading(true);
     listGeneratedVideos()
       .then((items) => {
-        if (!mounted) return;
         const urls: Record<string, { video: string; cover?: string }> = {};
         for (const item of items) {
           urls[item.id] = {
             video: URL.createObjectURL(item.videoBlob),
             cover: item.coverBlob ? URL.createObjectURL(item.coverBlob) : undefined,
           };
+        }
+        if (!mounted) {
+          Object.values(urls).forEach((u) => {
+            URL.revokeObjectURL(u.video);
+            if (u.cover) URL.revokeObjectURL(u.cover);
+          });
+          return;
         }
         setObjectUrls((prev) => {
           Object.values(prev).forEach((u) => {
@@ -81,6 +98,16 @@ export const VideoLibraryView: React.FC<VideoLibraryViewProps> = ({
 
   const handleDelete = async (id: string) => {
     await deleteGeneratedVideo(id);
+    setObjectUrls((prev) => {
+      const entry = prev[id];
+      if (entry) {
+        URL.revokeObjectURL(entry.video);
+        if (entry.cover) URL.revokeObjectURL(entry.cover);
+      }
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
     setVideos((prev) => {
       const next = prev.filter((v) => v.id !== id);
       if (activeVideoId === id) {
